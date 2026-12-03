@@ -76,7 +76,7 @@ static pmCallBacks_t pmCallbacks;
 static uint8_t findDiskArbitrationPatch[] = { 0x83, 0xF8, 0x02 };
 static uint8_t replDiskArbitrationPatch[] = { 0x83, 0xF8, 0x0F };
 
-const char *procBlacklist[10] = {};
+static const char *procBlacklist[10] = {};
 
 struct RestrictEventsPolicy {
 
@@ -102,6 +102,26 @@ struct RestrictEventsPolicy {
 		}
 
 		return 0;
+	}
+
+	/**
+	 *  Patch the unreadable disk case in DiskArbitrationAgent.
+	 *  The compare is only 3 bytes long, so require a conditional jump after it and a single match in the page.
+	 */
+	static bool patchDiskArbitration(void *data, size_t size) {
+		auto bytes = static_cast<uint8_t *>(data);
+		constexpr size_t length = sizeof(findDiskArbitrationPatch);
+		size_t match = 0, count = 0;
+		for (size_t i = 0; i + length + 1 < size; i++) {
+			if (memcmp(&bytes[i], findDiskArbitrationPatch, length) != 0) continue;
+			const uint8_t op = bytes[i + length];
+			if ((op & 0xF0) == 0x70 || (op == 0x0F && (bytes[i + length + 1] & 0xF0) == 0x80)) {
+				match = i;
+				count++;
+			}
+		}
+
+		return count == 1 && KernelPatcher::findAndReplace(&bytes[match], length, findDiskArbitrationPatch, length, replDiskArbitrationPatch, length);
 	}
 
 	/**
@@ -134,9 +154,7 @@ struct RestrictEventsPolicy {
 					 return;
 				 }
 			} else if (enableDiskArbitrationPatching && UNLIKELY(strcmp(path, binPathDiskArbitrationAgent) == 0)) {
-				if (UNLIKELY(KernelPatcher::findAndReplace(const_cast<void *>(data), size,
-																									 findDiskArbitrationPatch, sizeof(findDiskArbitrationPatch),
-																									 replDiskArbitrationPatch, sizeof(findDiskArbitrationPatch)))) {
+				if (UNLIKELY(patchDiskArbitration(const_cast<void *>(data), size))) {
 					DBGLOG("rev", "patched unreadable disk case in DiskArbitrationAgent");
 					return;
 				}
@@ -182,30 +200,30 @@ struct RestrictEventsPolicy {
 	/**
 	 *  Handler to patch userspace for Mountain Lion to El Capitan.
 	 */
-	static bool csValidatePageMountainLion(void *blobs, memory_object_kernel_t pager, memory_object_offset_t page_offset, const void *data, int *tainted) {
-		bool result = FunctionCast(csValidatePageMountainLion, orgCsValidateFunc)(blobs, pager, page_offset, data, tainted);
+	static boolean_t csValidatePageMountainLion(void *blobs, memory_object_kernel_t pager, memory_object_offset_t page_offset, const void *data, unsigned *tainted) {
+		boolean_t result = FunctionCast(csValidatePageMountainLion, orgCsValidateFunc)(blobs, pager, page_offset, data, tainted);
 		if (pager != nullptr && pager->mo_pager_ops == vnodePagerOpsKernel)
 			performReplacements(reinterpret_cast<vnode_pager_t>(pager)->vnode_handle, data, PAGE_SIZE);
 		return result;
 	}
 
-	static bool readNvramVariable(const char *fullName, const char16_t *unicodeName, const EFI_GUID *guid, void *dst, size_t max) {
+	/**
+	 *  Read a raw NVRAM variable, storage is null when the os-provided NVRAM is not available yet
+	 */
+	static bool readNvramVariable(NVStorage *storage, const char *fullName, const char16_t *unicodeName, const EFI_GUID *guid, void *dst, size_t max) {
 		// First try the os-provided NVStorage. If it is loaded, it is not safe to call EFI services.
-		NVStorage storage;
-		if (storage.init()) {
+		if (storage) {
 			uint32_t size = 0;
-			auto buf = storage.read(fullName, size, NVStorage::OptRaw);
-			if (buf) {
-				// Do not care if the value is a little bigger.
-				if (size <= max) {
-					memcpy(dst, buf, size);
-				}
-				Buffer::deleter(buf);
-			}
+			auto buf = storage->read(fullName, size, NVStorage::OptRaw);
+			if (!buf) return false;
 
-			storage.deinit();
-
-			return buf && size <= max;
+			const bool fits = size <= max;
+			if (fits)
+				memcpy(dst, buf, size);
+			else
+				SYSLOG("rev", "ignoring %s, %u bytes exceed the limit of %lu", fullName, size, max);
+			Buffer::deleter(buf);
+			return fits;
 		}
 
 		// Otherwise use EFI services if available.
@@ -216,6 +234,9 @@ struct RestrictEventsPolicy {
 			auto status = rt->getVariable(unicodeName, guid, &attr, &size, dst);
 
 			rt->put();
+			// The required size is returned when the buffer is too small.
+			if (size > max)
+				SYSLOG("rev", "ignoring %s, %llu bytes exceed the limit of %lu", fullName, size, max);
 			return status == EFI_SUCCESS && size <= max;
 		}
 
@@ -223,25 +244,46 @@ struct RestrictEventsPolicy {
 	}
 
 	/**
+	 * Cut the name at a word boundary to fit max characters, remove trailing spaces, and return the new length
+	 */
+	static size_t fitCpuName(char *name, size_t max) {
+		size_t len = strlen(name);
+		if (len > max) {
+			len = max;
+			if (name[max] != ' ') {
+				while (len > 0 && name[len - 1] != ' ') len--;
+				if (len == 0) len = max;
+			}
+		}
+		while (len > 0 && name[len - 1] == ' ') len--;
+		name[len] = '\0';
+		return len;
+	}
+
+	/**
 	 * Prepare the CPU brand string when patching is enabled
 	 */
-	static void prepareCpuNamePatch() {
+	static void prepareCpuNamePatch(NVStorage *storage) {
 		// Default to true on non-Intel
 		uint32_t b = 0, c = 0, d = 0;
 		CPUInfo::getCpuid(0, 0, nullptr, &b, &c, &d);
 		int patchCpu = b != CPUInfo::signature_INTEL_ebx || c != CPUInfo::signature_INTEL_ecx || d != CPUInfo::signature_INTEL_edx;
-		if (PE_parse_boot_argn("revcpu", &patchCpu, sizeof(patchCpu)))
+		int nvramCpu = 0;
+		if (PE_parse_boot_argn("revcpu", &patchCpu, sizeof(patchCpu))) {
 			DBGLOG("rev", "read revcpu override from boot-args - %d", patchCpu);
-		else if (readNvramVariable(NVRAM_PREFIX(LILU_VENDOR_GUID, "revcpu"), u"revcpu", &EfiRuntimeServices::LiluVendorGuid, &patchCpu, sizeof(patchCpu)))
+		} else if (readNvramVariable(storage, NVRAM_PREFIX(LILU_VENDOR_GUID, "revcpu"), u"revcpu", &EfiRuntimeServices::LiluVendorGuid, &nvramCpu, sizeof(nvramCpu))) {
+			// Accept both integers and single digit strings.
+			patchCpu = nvramCpu >= '0' && nvramCpu <= '9' ? nvramCpu - '0' : nvramCpu;
 			DBGLOG("rev", "read revcpu override from NVRAM - %d", patchCpu);
-		else
+		} else {
 			DBGLOG("rev", "using CPUID-based revcpu value - %d", patchCpu);
+		}
 		if (patchCpu == 0) return;
 
 		uint32_t patch[CpuSignatureWords] {};
 		if (PE_parse_boot_argn("revcpuname", patch, sizeof(patch))) {
 			DBGLOG("rev", "read revcpuname from boot-args");
-		} else if (readNvramVariable(NVRAM_PREFIX(LILU_VENDOR_GUID, "revcpuname"), u"revcpuname", &EfiRuntimeServices::LiluVendorGuid, patch, sizeof(patch))) {
+		} else if (readNvramVariable(storage, NVRAM_PREFIX(LILU_VENDOR_GUID, "revcpuname"), u"revcpuname", &EfiRuntimeServices::LiluVendorGuid, patch, sizeof(patch))) {
 			DBGLOG("rev", "read revcpuname from NVRAM");
 		} else {
 			DBGLOG("rev", "read revcpuname from default");
@@ -254,34 +296,38 @@ struct RestrictEventsPolicy {
 		brandStr[sizeof(patch) - 1] = '\0';
 		while (brandStr[0] == ' ') brandStr++;
 		if (brandStr[0] == '\0') return;
-		auto len = strlen(brandStr);
+		auto len = fitCpuName(brandStr, sizeof(patch) - 1);
 		memcpy(&cpuReplPatch[1], brandStr, len);
 		cpuReplSize = len + 2;
 
 		DBGLOG("rev", "requested to patch CPU name to %s", brandStr);
 	}
 
+	/**
+	 * Check whether a list separated by commas, semicolons, or whitespace contains the option
+	 */
 	static bool hasOption(const char *list, const char *option) {
+		auto isSeparator = [](char c) {
+			return c == ',' || c == ';' || c == ' ' || c == '\t' || c == '\r' || c == '\n';
+		};
+
 		const size_t length = strlen(option);
 		while (*list) {
-			while (*list == ' ' || *list == '\t') ++list;
 			const char *start = list;
-			while (*list && *list != ',') ++list;
-			const char *end = list;
-			while (end > start && (end[-1] == ' ' || end[-1] == '\t')) --end;
-			if (static_cast<size_t>(end - start) == length && memcmp(start, option, length) == 0)
+			while (*list && !isSeparator(*list)) ++list;
+			if (static_cast<size_t>(list - start) == length && memcmp(start, option, length) == 0)
 				return true;
 			if (*list) ++list;
 		}
 		return false;
 	}
 
-	static void getBlockedProcesses(BaseDeviceInfo *info) {
+	static void getBlockedProcesses(BaseDeviceInfo *info, NVStorage *storage) {
 		// Updates procBlacklist with list of processes to block
 		char value[128] {};
 		if (PE_parse_boot_argn("revblock", value, sizeof(value))) {
 			DBGLOG("rev", "read revblock from boot-args");
-		} else if (readNvramVariable(NVRAM_PREFIX(LILU_VENDOR_GUID, "revblock"), u"revblock", &EfiRuntimeServices::LiluVendorGuid, value, sizeof(value))) {
+		} else if (readNvramVariable(storage, NVRAM_PREFIX(LILU_VENDOR_GUID, "revblock"), u"revblock", &EfiRuntimeServices::LiluVendorGuid, value, sizeof(value))) {
 			DBGLOG("rev", "read revblock from NVRAM");
 		} else {
 			strlcpy(value, "auto", sizeof(value));
@@ -295,8 +341,8 @@ struct RestrictEventsPolicy {
 			if (hasOption(value, "pci") || hasOption(value, "auto")) {
 				if (getKernelVersion() >= KernelVersion::Catalina) {
 					DBGLOG("rev", "disabling PCIe & memory notifications");
-					procBlacklist[i++] = (char *)"/System/Library/CoreServices/ExpansionSlotNotification";
-					procBlacklist[i++] = (char *)"/System/Library/CoreServices/MemorySlotNotification";
+					procBlacklist[i++] = "/System/Library/CoreServices/ExpansionSlotNotification";
+					procBlacklist[i++] = "/System/Library/CoreServices/MemorySlotNotification";
 				}
 			}
 		}
@@ -305,7 +351,7 @@ struct RestrictEventsPolicy {
 		if (hasOption(value, "gmux")) {
 			if (getKernelVersion() >= KernelVersion::BigSur) {
 				DBGLOG("rev", "disabling displaypolicyd");
-				procBlacklist[i++] = (char *)"/usr/libexec/displaypolicyd";
+				procBlacklist[i++] = "/usr/libexec/displaypolicyd";
 			}
 		}
 
@@ -313,7 +359,7 @@ struct RestrictEventsPolicy {
 		if (hasOption(value, "media")) {
 			if (getKernelVersion() >= KernelVersion::Ventura) {
 				DBGLOG("rev", "disabling mediaanalysisd");
-				procBlacklist[i++] = (char *)"/System/Library/PrivateFrameworks/MediaAnalysis.framework/Versions/A/mediaanalysisd";
+				procBlacklist[i++] = "/System/Library/PrivateFrameworks/MediaAnalysis.framework/Versions/A/mediaanalysisd";
 			}
 		}
 
@@ -357,11 +403,11 @@ struct RestrictEventsPolicy {
 	/**
 	 * Retrieve which system UI is to be enabled
 	 */
-	static void processEnableUIPatch(BaseDeviceInfo *info) {
+	static void processEnableUIPatch(BaseDeviceInfo *info, NVStorage *storage) {
 		char value[128] {};
 		if (PE_parse_boot_argn("revpatch", value, sizeof(value))) {
 			DBGLOG("rev", "read revpatch from boot-args");
-		} else if (readNvramVariable(NVRAM_PREFIX(LILU_VENDOR_GUID, "revpatch"), u"revpatch", &EfiRuntimeServices::LiluVendorGuid, value, sizeof(value))) {
+		} else if (readNvramVariable(storage, NVRAM_PREFIX(LILU_VENDOR_GUID, "revpatch"), u"revpatch", &EfiRuntimeServices::LiluVendorGuid, value, sizeof(value))) {
 			DBGLOG("rev", "read revpatch from NVRAM");
 		} else {
 			strlcpy(value, "auto", sizeof(value));
@@ -387,6 +433,11 @@ struct RestrictEventsPolicy {
 	 */
 	static void calculatePatchedBrandString() {
 		auto cc = getCoreCount();
+		if (cc == 0) {
+			SYSLOG("rev", "failed to obtain core count, disabling CPU name patch");
+			cpuReplSize = 0;
+			return;
+		}
 
 		switch (cc) {
 			case 1:
@@ -446,10 +497,8 @@ struct RestrictEventsPolicy {
 		}
 
 		// The next string in the shared cache may start immediately after the match.
-		if (cpuReplSize > cpuFindSize) {
-			cpuReplSize = cpuFindSize;
-			cpuReplPatch[cpuReplSize - 1] = '\0';
-		}
+		// Both sizes include the leading and trailing null bytes.
+		cpuReplSize = fitCpuName(reinterpret_cast<char *>(&cpuReplPatch[1]), cpuFindSize - 2) + 2;
 
 		DBGLOG("rev", "chosen %s patch for %u core CPU", cpuFindPatch + 1, cc);
 	}
@@ -512,14 +561,21 @@ PluginConfiguration ADDPR(config) {
 		verboseProcessLogging = checkKernelArgument("-revproc");
 #endif
 		auto di = BaseDeviceInfo::get();
-		RestrictEventsPolicy::getBlockedProcesses(&di);
-		RestrictEventsPolicy::processEnableUIPatch(&di);
+		NVStorage nvram;
+		NVStorage *storage = nvram.init() ? &nvram : nullptr;
+		RestrictEventsPolicy::getBlockedProcesses(&di, storage);
+		RestrictEventsPolicy::processEnableUIPatch(&di, storage);
+		// Userspace is only patched in normal mode.
+		if (enableCpuNamePatching && (lilu.getRunMode() & LiluAPI::RunningNormal) != 0)
+			RestrictEventsPolicy::prepareCpuNamePatch(storage);
+		if (storage) storage->deinit();
+
 		if (procBlacklist[0] != nullptr || verboseProcessLogging)
 			restrictEventsPolicy.policy.registerPolicy();
 		revassetIsSet = enableAssetPatching;
 		revsbvmmIsSet = enableSbvmmPatching;
 
-		if ((lilu.getRunMode() & LiluAPI::RunningNormal) != 0 || (lilu.getRunMode() & LiluAPI::AllowInstallerRecovery) != 0) {
+		if ((lilu.getRunMode() & LiluAPI::RunningNormal) != 0 || (lilu.getRunMode() & LiluAPI::RunningInstallerRecovery) != 0) {
 			// Rename existing values to invalid ones to avoid matching.
 			if (enablePciUiPatching && strcmp(di.modelIdentifier, "MacPro7,1") == 0) {
 				// on 13.0 MacPro7,1 string literal is inlined, but "MacPro7," will do the matching.
@@ -546,12 +602,12 @@ PluginConfiguration ADDPR(config) {
 				binPathSystemInformation = getKernelVersion() >= KernelVersion::Catalina ? binPathSystemInformationCatalina : binPathSystemInformationLegacy;
 			}
 
-			if (enableCpuNamePatching)
-				RestrictEventsPolicy::prepareCpuNamePatch();
 			if ((lilu.getRunMode() & LiluAPI::RunningNormal) != 0 &&
 				(modelFindPatch != nullptr || cpuReplSize > 0 || enableDiskArbitrationPatching)) {
 				lilu.onPatcherLoadForce([](void *user, KernelPatcher &patcher) {
 					if (cpuReplSize > 0) RestrictEventsPolicy::calculatePatchedBrandString();
+					if (modelFindPatch == nullptr && cpuReplSize == 0 && !enableDiskArbitrationPatching) return;
+
 					KernelPatcher::RouteRequest csRoute =
 					getKernelVersion() >= KernelVersion::BigSur ?
 					KernelPatcher::RouteRequest("_cs_validate_page", RestrictEventsPolicy::csValidatePageBigSur, orgCsValidateFunc) :
@@ -560,8 +616,11 @@ PluginConfiguration ADDPR(config) {
 					 KernelPatcher::RouteRequest("_cs_validate_page", RestrictEventsPolicy::csValidatePageMountainLion, orgCsValidateFunc));
 					if (getKernelVersion() < KernelVersion::Sierra) {
 						vnodePagerOpsKernel = reinterpret_cast<void *>(patcher.solveSymbol(KernelPatcher::KernelID, "_vnode_pager_ops"));
-						if (!vnodePagerOpsKernel)
+						if (!vnodePagerOpsKernel) {
 							SYSLOG("rev", "failed to solve _vnode_pager_ops");
+							patcher.clearError();
+							return;
+						}
 					}
 					if (!patcher.routeMultipleLong(KernelPatcher::KernelID, &csRoute, 1))
 						SYSLOG("rev", "failed to route cs validation pages");

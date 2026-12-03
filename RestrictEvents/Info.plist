@@ -97,11 +97,9 @@
 				<string>pci8086,8cc6</string>
 				<string>pci8086,8c41</string>
 				<string>pci8086,8c42</string>
-				<string>pci8086,8c44</string>
 				<string>pci8086,8c46</string>
 				<string>pci8086,8c49</string>
 				<string>pci8086,8c4a</string>
-				<string>pci8086,8c4b</string>
 				<string>pci8086,8c4c</string>
 				<string>pci8086,8c4e</string>
 				<string>pci8086,8c4f</string>
@@ -145,7 +143,7 @@
 	<key>OSBundleLibraries</key>
 	<dict>
 		<key>as.vit9696.Lilu</key>
-		<string>1.2.0</string>
+		<string>1.6.1</string>
 		<key>com.apple.kpi.bsd</key>
 		<string>12.0.0</string>
 		<key>com.apple.kpi.dsep</key>

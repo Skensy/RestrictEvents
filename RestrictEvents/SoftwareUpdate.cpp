@@ -144,25 +144,47 @@ static sysctl_oid *sysctl_by_name(sysctl_oid_list *sysctl_children, const char *
 }
 
 static mach_vm_address_t org_sysctl_vmm_present;
+static char *(*org_proc_best_name)(proc_t);
+
+static bool hasPrefix(const char *str, const char *prefix) {
+	return strncmp(str, prefix, strlen(prefix)) == 0;
+}
+
+/**
+ *  Check for userspace OS updaters and installers. The short name is limited to 16 characters (MAXCOMLEN).
+ */
+static bool isUpdaterProcess(const char *procname, proc_t proc) {
+	if (strcmp(procname, "softwareupdated") == 0 ||
+		strcmp(procname, "osinstallersetup") == 0) // Primarily for 'Install macOS.app'
+		return true;
+
+	if (strcmp(procname, "com.apple.Mobile") != 0)
+		return false;
+
+	// Use the long name to exclude unrelated services when it is available.
+	const char *name = org_proc_best_name ? org_proc_best_name(proc) : nullptr;
+	if (!name || !hasPrefix(name, "com.apple.Mobile") || name[strlen("com.apple.Mobile")] == '\0')
+		return true;
+	return hasPrefix(name, "com.apple.MobileSoftwareUpdate") || hasPrefix(name, "com.apple.MobileAsset");
+}
+
 static int my_sysctl_vmm_present(__unused struct sysctl_oid *oidp, __unused void *arg1, int arg2, struct sysctl_req *req) {
-	char procname[64];
-	proc_name(proc_pid(req->p), procname, sizeof(procname));
-	// SYSLOG("supd", "\n\n\n\nsoftwareupdated vmm_present %d - >>> %s <<<<\n\n\n\n", arg2, procname);
-	if (revsbvmmIsSet && (
-		// Always return 1 in recovery/installers
-		(lilu.getRunMode() & LiluAPI::RunningInstallerRecovery) != 0 ||
-		// Otherwise, check if userspace OS updaters/installers
-		(
-		 strcmp(procname, "softwareupdated") == 0 ||
-		 strcmp(procname, "com.apple.Mobile") == 0 ||
-		 strcmp(procname, "osinstallersetup") == 0    // Primarily for 'Install macOS.app'
-		)
-	)) {
+	// Always return 1 in recovery/installers
+	bool present = revsbvmmIsSet && (lilu.getRunMode() & LiluAPI::RunningInstallerRecovery) != 0;
+	if (!present) {
+		char procname[64] {};
+		proc_name(proc_pid(req->p), procname, sizeof(procname));
+		// SYSLOG("supd", "\n\n\n\nsoftwareupdated vmm_present %d - >>> %s <<<<\n\n\n\n", arg2, procname);
+		present = revsbvmmIsSet && isUpdaterProcess(procname, req->p);
+		if (!present && revassetIsSet && hasPrefix(procname, "AssetCache")) {
+			int hv_vmm_present_off = 0;
+			return SYSCTL_OUT(req, &hv_vmm_present_off, sizeof(hv_vmm_present_off));
+		}
+	}
+
+	if (present) {
 		int hv_vmm_present_on = 1;
 		return SYSCTL_OUT(req, &hv_vmm_present_on, sizeof(hv_vmm_present_on));
-	} else if (revassetIsSet && (strncmp(procname, "AssetCache",  sizeof("AssetCache")-1) == 0)) {
-		int hv_vmm_present_off = 0;
-		return SYSCTL_OUT(req, &hv_vmm_present_off, sizeof(hv_vmm_present_off));
 	}
 
 	return FunctionCast(my_sysctl_vmm_present, org_sysctl_vmm_present)(oidp, arg1, arg2, req);
@@ -208,6 +230,10 @@ static void routeSysctl(KernelPatcher &patcher, const char *name, sysctl_handler
 }
 
 void rerouteHvVmm(KernelPatcher &patcher) {
+	if (revsbvmmIsSet) {
+		org_proc_best_name = reinterpret_cast<decltype(org_proc_best_name)>(patcher.solveSymbol(KernelPatcher::KernelID, "_proc_best_name"));
+		if (!org_proc_best_name) patcher.clearError();
+	}
 	routeSysctl(patcher, "kern.hv_vmm_present", my_sysctl_vmm_present, org_sysctl_vmm_present);
 }
 

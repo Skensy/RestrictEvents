@@ -1,5 +1,16 @@
 RestrictEvents Changelog
 ========================
+#### v1.2.0 (local fork)
+- Shorten CPU names at a word boundary and skip CPU name patching when the core count is unknown.
+- Require a unique compare followed by a conditional jump for the `diskread` patch.
+- Report VMM only to MobileSoftwareUpdate and MobileAsset services instead of every `com.apple.Mobile*` process.
+- Accept `revcpu` strings in NVRAM and whitespace or semicolons between `revpatch` and `revblock` options.
+- Log oversized NVRAM values and open NVRAM storage once.
+- Fix the page validation return type on Mountain Lion through El Capitan and skip the hook without `_vnode_pager_ops`.
+- Skip CPU name preparation outside of normal mode.
+- Require Lilu 1.6.1, remove duplicate PCI identifiers and `libkmod.a` linking, and pin CI dependencies.
+- Replace the launch benchmark with a lower overhead version.
+
 #### v1.1.9 (local fork)
 - Preserve the kernel validation result on macOS Sierra through Catalina.
 - Publish the original sysctl handlers before enabling the VMM and F16C hooks.

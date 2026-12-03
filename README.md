@@ -7,6 +7,8 @@ RestrictEvents
 
 - `/System/Library/CoreServices/ExpansionSlotNotification`
 - `/System/Library/CoreServices/MemorySlotNotification`
+- `/usr/libexec/displaypolicyd` (optional)
+- `/System/Library/PrivateFrameworks/MediaAnalysis.framework/Versions/A/mediaanalysisd` (optional)
 
 The list of patches currently includes:
 
@@ -33,7 +35,7 @@ _Note_: Apple CPU identifier must be `0x0F01` for 8 core CPUs or higher and `0x0
   - `none` - disable all patching
   - `auto` - same as `memtab,pci,cpuname`, without `memtab` and `pci` patches being applied on real Macs
 - `revcpu=value` to enable (`1`, non-Intel default)/disable (`0`, Intel default) CPU brand string patching.
-- `revcpuname=value` custom CPU brand string (taken from CPUID otherwise). The displayed name is truncated to fit the original model-specific CPU label.
+- `revcpuname=value` custom CPU brand string (taken from CPUID otherwise). The displayed name is shortened at a word boundary to fit the original model-specific CPU label. Use NVRAM for names with spaces.
 - `revblock=value` to block processes as comma separated options. Default value is `auto`.
   - `pci` - prevent PCI and RAM configuration notifications on MacPro7,1 platforms
   - `gmux` - block displaypolicyd on Big Sur+ (for genuine MacBookPro9,1/10,1)
@@ -41,7 +43,7 @@ _Note_: Apple CPU identifier must be `0x0F01` for 8 core CPUs or higher and `0x0
   - `none` - disable all blocking
   - `auto` - same as `pci`
 
-_Note_: `4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102:revpatch`, `4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102:revcpu`, `4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102:revcpuname` and `4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102:revblock` NVRAM variables work the same as the boot arguments, but have lower priority.
+_Note_: `4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102:revpatch`, `4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102:revcpu`, `4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102:revcpuname` and `4D1FDA02-38C7-4A6A-9CC6-4BCCA8B30102:revblock` NVRAM variables work the same as the boot arguments, but have lower priority. NVRAM values over 128 bytes for `revpatch` and `revblock` or 48 bytes for `revcpuname` are ignored.
 
 #### Removing badges (This works until macOS 13)
 
